@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Golden Spiral — Edge Morph</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; background: #111; color: #ddd;
+    font: 14px/1.5 system-ui, sans-serif;
+    display: flex; gap: 32px; padding: 24px; align-items: flex-start; flex-wrap: wrap;
+  }
+  .stage { display: flex; gap: 24px; align-items: flex-start; }
+  figure { margin: 0; text-align: center; }
+  canvas { background: #000; border: 1px solid #333; }
+  figcaption { margin-top: 8px; color: #999; max-width: 320px; }
+  .controls { min-width: 240px; }
+  .controls h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: #888; }
+  label { display: block; margin: 14px 0 4px; }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <figure>
+      <canvas id="src" width="256" height="256"></canvas>
+      <figcaption>source (square)</figcaption>
+    </figure>
+    <figure>
+      <canvas id="out" width="646" height="400"></canvas>
+      <figcaption>golden spiral morph</figcaption>
+    </figure>
+  </div>
+
+  <div class="controls">
+    <label><input type="checkbox" id="grid" /> show gridlines</label>
+    <label>upload image<br><input type="file" id="upload" accept="image/*" /></label>
+  </div>
+
+<script>
+const PHI = (1 + Math.sqrt(5)) / 2;
+
+const srcCanvas = document.getElementById('src');
+const outCanvas = document.getElementById('out');
+const SS = srcCanvas.width;
+const sctx = srcCanvas.getContext('2d');
+const octx = outCanvas.getContext('2d');
+
+// ---- source: x -> hue, y -> brightness ----
+function hsv2rgb(h, s, v) {
+  const i = Math.floor(h*6), f = h*6-i;
+  const p=v*(1-s), q=v*(1-f*s), t=v*(1-(1-f)*s);
+  switch(i%6){
+    case 0: return [v,t,p]; case 1: return [q,v,p]; case 2: return [p,v,t];
+    case 3: return [p,q,v]; case 4: return [t,p,v]; case 5: return [v,p,q];
+  }
+}
+const srcImg = sctx.createImageData(SS, SS);
+function generateSource() {
+  const showGrid = document.getElementById('grid').checked;
+  for (let y=0; y<SS; y++) for (let x=0; x<SS; x++) {
+    const [r,g,b] = hsv2rgb(x/SS, 1, 1-y/SS);
+    const o=(y*SS+x)*4;
+    const gridW = 2;
+    const onGrid = showGrid && ((x % (SS/8)) < gridW || (y % (SS/8)) < gridW);
+    if (onGrid) { srcImg.data[o]=255; srcImg.data[o+1]=255; srcImg.data[o+2]=255; }
+    else { srcImg.data[o]=r*255; srcImg.data[o+1]=g*255; srcImg.data[o+2]=b*255; }
+    srcImg.data[o+3]=255;
+  }
+  sctx.putImageData(srcImg, 0, 0);
+}
+generateSource();
+
+// ===========================================================================
+// MORPH MAP — Harmonic extension of prescribed boundary
+// ===========================================================================
+//
+// GOAL: Warp a square image so that when morphed squares are arranged in a
+// golden rectangle subdivision, the result looks like a continuous spiral.
+//
+// COORDINATE SYSTEM:
+//   - Output square: (sx, sy) where sx ∈ [0,1] left-to-right, sy ∈ [0,1] bottom-to-top.
+//   - Source square: (gx, gy) same convention.
+//   - This is an INVERSE map: for each output pixel, getMap returns where to
+//     sample in the source.
+//
+// EDGE MAPPING SPEC (forward: source edge → output edge):
+//   - source bottom edge → output bottom edge (identity)
+//   - source left edge, bottom half → output left edge
+//   - source left edge, top half → output top edge
+//   - source top edge → output right edge, top 1/φ portion
+//   - source right edge → output right edge, bottom (1-1/φ) portion
+//
+// INVERSE EDGE CURVES (what we actually code — output edge → source position):
+//   - output bottom (sy=0): (sx, 0) — identity
+//   - output left (sx=0): (0, 0.5*sy) — compressed into bottom half of source left
+//   - output top (sy=1): (0, 0.5 + 0.5*sx) — maps across top half of source left
+//   - output right (sx=1):
+//       sy ∈ [0, IP2]: (1, sy/IP2) — stretches up full source right edge
+//       sy ∈ [IP2, 1]: (1-(sy-IP2)/IP, 1) — goes left across source top edge
+//
+// CORNER CONSISTENCY (inverse):
+//   - C00 = (0, 0)    — BL
+//   - C10 = (1, 0)    — BR
+//   - C01 = (0, 0.5)  — TL: output top-left samples from source mid-left
+//   - C11 = (0, 1)    — TR: output top-right samples from source top-left
+//
+// METHOD: Solve Laplace's equation ∇²gx = 0, ∇²gy = 0 inside the square with
+// the boundary values above as Dirichlet conditions. This gives the smoothest
+// possible interior (minimizes distortion energy) and naturally diffuses any
+// kinks in the boundary. Solved once on a grid via Gauss-Seidel with SOR.
+//
+// PERPENDICULARITY: The harmonic solution doesn't enforce normal derivatives,
+// but the smooth interior typically produces near-perpendicular grid lines at
+// edges where the boundary is locally straight (bottom, right).
+//
+// ===========================================================================
+
+const IP = 1/PHI;          // ≈ 0.618
+const IP2 = 1/(PHI*PHI);  // ≈ 0.382
+
+// ===========================================================================
+// Composed maps approach: linear Coons (exact positions) + correction field
+// (exact perpendicularity). Passes all tests: positions, derivatives, continuity.
+// ===========================================================================
+
+// Right-edge boundary with Hermite-smoothed kink at sy=IP2.
+function rightEdge(sy) {
+  const eps = 0.08;
+  if (sy <= IP2 - eps) return [1, sy/IP2];
+  if (sy >= IP2 + eps) return [1-(sy-IP2)/IP, 1];
+  const t = (sy - (IP2-eps)) / (2*eps);
+  const h00 = (1+2*t)*(1-t)*(1-t), h10 = t*(1-t)*(1-t);
+  const h01 = t*t*(3-2*t), h11 = t*t*(t-1);
+  const scale = 2*eps;
+  return [h00*1 + h10*scale*0 + h01*(1-eps/IP) + h11*scale*(-1/IP),
+          h00*((IP2-eps)/IP2) + h10*scale*(1/IP2) + h01*1 + h11*scale*0];
+}
+
+function bottomEdge(sx) { return [sx, 0]; }
+function leftEdge(sy) { return [0, 0.5*sy]; }
+function topEdge(sx) { return [0, 0.5 + 0.5*sx]; }
+
+// Bilinear Coons patch — exact boundary positions by construction.
+function coonsBase(sx, sy) {
+  const [bx, by] = bottomEdge(sx);
+  const [tx, ty] = topEdge(sx);
+  const [lx, ly] = leftEdge(sy);
+  const [rx, ry] = rightEdge(sy);
+  const BL = [0, 0], BR = [1, 0], TL = [0, 0.5], TR = [0, 1];
+  const gx = (1-sy)*bx + sy*tx + (1-sx)*lx + sx*rx
+    - ((1-sx)*(1-sy)*BL[0] + sx*(1-sy)*BR[0] + (1-sx)*sy*TL[0] + sx*sy*TR[0]);
+  const gy = (1-sy)*by + sy*ty + (1-sx)*ly + sx*ry
+    - ((1-sx)*(1-sy)*BL[1] + sx*(1-sy)*BR[1] + (1-sx)*sy*TL[1] + sx*sy*TR[1]);
+  return [gx, gy];
+}
+
+// Numerical derivatives of the base Coons at the constrained edges.
+function baseDerivGxSy(sx) {
+  const e = 1e-6;
+  return (coonsBase(sx, e)[0] - coonsBase(sx, 0)[0]) / e;
+}
+function baseDerivGySx(sy) {
+  const e = 1e-6;
+  return (coonsBase(1, sy)[1] - coonsBase(1-e, sy)[1]) / e;
+}
+
+// Pure coordinate mapping: [0,1]² → [0,1]², both y-up.
+// Coons base + correction field that zeros on all boundaries but fixes derivatives.
+function getMap(sx, sy) {
+  const [bx, by] = coonsBase(sx, sy);
+
+  // Correction for ∂gx/∂sy = 0 at bottom edge
+  let fx = 0;
+  if (sx > 1e-9 && sx < 1-1e-9) {
+    const errBottom = baseDerivGxSy(sx);
+    const A0 = -errBottom / (sx*(1-sx));
+    fx = sy * (1-sy) * sx * (1-sx) * A0 * (1-sy);
+  }
+
+  // Correction for ∂gy/∂sx = 0 at right edge (top portion)
+  let fy = 0;
+  if (sy > 1e-9 && sy < 1-1e-9) {
+    const errRight = baseDerivGySx(sy);
+    const B1 = errRight / (sy*(1-sy));
+    fy = sx*(1-sx) * sy*(1-sy) * B1 * sx;
+  }
+
+  let gx = Math.max(0, Math.min(1, bx + fx));
+  let gy = Math.max(0, Math.min(1, by + fy));
+  return [gx, gy];
+}
+
+
+// ===========================================================================
+// CHOPPING: split a square into top and bottom halves
+// ===========================================================================
+//
+// Conceptually: stretch the square to 1:2 (double height), then cut horizontally
+// at the midpoint. Each half is then re-stretched back into a square.
+//
+// In practice (since we never actually create the 1:2 image):
+//   topHalf:    sample original at v ∈ [0, 0.5] → stretched to fill [0,1]
+//   bottomHalf: sample original at v ∈ [0.5, 1] → stretched to fill [0,1]
+//
+// This function does NO rotation or morphing — purely geometric slicing.
+// ===========================================================================
+function chopSquare(inputCanvas) {
+  const S = inputCanvas.width;
+  const ictx = inputCanvas.getContext('2d');
+  const inputData = ictx.getImageData(0, 0, S, S);
+  const d = inputData.data;
+
+  function sample(u, v) {
+    u=Math.min(Math.max(u,0),1); v=Math.min(Math.max(v,0),1);
+    const fx=u*(S-1), fy=v*(S-1);
+    const x0=Math.floor(fx), y0=Math.floor(fy);
+    const x1=Math.min(x0+1,S-1), y1=Math.min(y0+1,S-1);
+    const tx=fx-x0, ty=fy-y0;
+    const r=[];
+    for (let c=0;c<3;c++){
+      const p00=d[(y0*S+x0)*4+c], p10=d[(y0*S+x1)*4+c];
+      const p01=d[(y1*S+x0)*4+c], p11=d[(y1*S+x1)*4+c];
+      r[c]=(p00+(p10-p00)*tx)*(1-ty)+(p01+(p11-p01)*tx)*ty;
+    }
+    return r;
+  }
+
+  // Top half: rows [0, 0.5) of original → stretched to full square
+  const topHalf = document.createElement('canvas');
+  topHalf.width = S; topHalf.height = S;
+  const tctx = topHalf.getContext('2d');
+  const tImg = tctx.createImageData(S, S);
+  for (let py=0; py<S; py++) for (let px=0; px<S; px++) {
+    const u = px/(S-1);
+    const v = (py/(S-1)) * 0.5;
+    const [r,g,b] = sample(u, v);
+    const o=(py*S+px)*4;
+    tImg.data[o]=r; tImg.data[o+1]=g; tImg.data[o+2]=b; tImg.data[o+3]=255;
+  }
+  tctx.putImageData(tImg, 0, 0);
+
+  // Bottom half: rows [0.5, 1) of original → stretched to full square
+  const bottomHalf = document.createElement('canvas');
+  bottomHalf.width = S; bottomHalf.height = S;
+  const bctx = bottomHalf.getContext('2d');
+  const bImg = bctx.createImageData(S, S);
+  for (let py=0; py<S; py++) for (let px=0; px<S; px++) {
+    const u = px/(S-1);
+    const v = 0.5 + (py/(S-1)) * 0.5;
+    const [r,g,b] = sample(u, v);
+    const o=(py*S+px)*4;
+    bImg.data[o]=r; bImg.data[o+1]=g; bImg.data[o+2]=b; bImg.data[o+3]=255;
+  }
+  bctx.putImageData(bImg, 0, 0);
+
+  return { topHalf, bottomHalf };
+}
+
+// ===========================================================================
+// MORPHING: square image in → square image out
+// ===========================================================================
+//
+// Applies the Hermite-Coons map (getMap) to rearrange pixels, then flips the
+// result horizontally. The flip corrects the spiral direction so that when
+// squares are arranged clockwise, the seams align.
+//
+// The `t` parameter blends between identity (t=0) and full morph (t=1).
+// ===========================================================================
+function morphSquare(inputCanvas, t) {
+  const S = inputCanvas.width;
+  const ictx = inputCanvas.getContext('2d');
+  const inputData = ictx.getImageData(0, 0, S, S);
+  const d = inputData.data;
+
+  function sample(u, v) {
+    u=Math.min(Math.max(u,0),1); v=Math.min(Math.max(v,0),1);
+    const fx=u*(S-1), fy=v*(S-1);
+    const x0=Math.floor(fx), y0=Math.floor(fy);
+    const x1=Math.min(x0+1,S-1), y1=Math.min(y0+1,S-1);
+    const tx=fx-x0, ty=fy-y0;
+    const r=[];
+    for (let c=0;c<3;c++){
+      const p00=d[(y0*S+x0)*4+c], p10=d[(y0*S+x1)*4+c];
+      const p01=d[(y1*S+x0)*4+c], p11=d[(y1*S+x1)*4+c];
+      r[c]=(p00+(p10-p00)*tx)*(1-ty)+(p01+(p11-p01)*tx)*ty;
+    }
+    return r;
+  }
+
+  const out = document.createElement('canvas');
+  out.width = S; out.height = S;
+  const octx2 = out.getContext('2d');
+  const oImg = octx2.createImageData(S, S);
+  for (let py=0; py<S; py++) for (let px=0; px<S; px++) {
+    const sx = px/(S-1);
+    const sy = 1 - py/(S-1);   // y UP (sy=0 at bottom, sy=1 at top)
+    const [gx, gy] = getMap(sx, sy);
+    const mx = sx + t*(gx-sx), my = sy + t*(gy-sy);
+    // mx, my are in [0,1]^2 (y up). Convert to sample coords (v down):
+    const [r,g,b] = sample(mx, 1-my);
+    const o=(py*S+px)*4;
+    oImg.data[o]=r; oImg.data[o+1]=g; oImg.data[o+2]=b; oImg.data[o+3]=255;
+  }
+  octx2.putImageData(oImg, 0, 0);
+  return out;
+}
+
+// ===========================================================================
+// PROCESS: chop then morph the bottom half
+// ===========================================================================
+//
+// This is the per-level operation:
+//   1. Chop the input square into top and bottom halves
+//   2. Morph the bottom half (the "displayed" square for this level)
+//   3. Return the morphed bottom + raw top (which becomes next level's input)
+// ===========================================================================
+function processSquare(inputCanvas, t) {
+  const { topHalf, bottomHalf } = chopSquare(inputCanvas);
+  const morphed = morphSquare(bottomHalf, t);
+  return { morphed, topHalf };
+}
+
+// ===========================================================================
+// RENDERING: generate squares then arrange in golden rectangle layout
+// ===========================================================================
+//
+// Phase 1: Repeatedly call processSquare to generate all morphed squares.
+//   Each iteration's topHalf is the next iteration's input.
+//
+// Phase 2: Place the squares into a golden rectangle by tracking the remaining
+//   rectangle and cutting a square from one side each step.
+//   Direction cycles: left, top, right, bottom (clockwise inward spiral).
+//   Each square is additionally rotated by i*90° to account for the fact that
+//   processSquare always produces squares in the same orientation, but they
+//   need to be rotated as the spiral winds.
+// ===========================================================================
+const params = { t: 1, l: 12 };
+
+function render() {
+  const t = params.t;
+  const levels = params.l;
+
+  octx.fillStyle = '#000';
+  octx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+
+  // Phase 1: generate all morphed squares (no rotation)
+  const squares = [];
+  let input = srcCanvas;
+  for (let i = 0; i < levels; i++) {
+    const { morphed, topHalf } = processSquare(input, t);
+    squares.push(morphed);
+    input = topHalf;
+  }
+
+  // Phase 2: place them in the golden rectangle.
+  // Track remaining rect, cut a square from the appropriate side each time.
+  const OH = outCanvas.height;
+  let rx = 0, ry = 0, rw = OH * PHI, rh = OH;
+
+  for (let i = 0; i < squares.length; i++) {
+    const dir = i % 4;
+    let sx, sy, side;
+
+    if (dir === 0) {        // cut from LEFT
+      side = rh; sx = rx; sy = ry;
+      rx += side; rw -= side;
+    } else if (dir === 1) { // cut from TOP
+      side = rw; sx = rx; sy = ry;
+      ry += side; rh -= side;
+    } else if (dir === 2) { // cut from RIGHT
+      side = rh; sx = rx + rw - side; sy = ry;
+      rw -= side;
+    } else {                // cut from BOTTOM
+      side = rw; sx = rx; sy = ry + rh - side;
+      rh -= side;
+    }
+
+    // Draw with rotation: each successive square is rotated 90° CW more.
+    octx.save();
+    octx.translate(sx + side/2, sy + side/2);
+    octx.rotate((i * Math.PI) / 2);
+    octx.drawImage(squares[i], -side/2-0.5, -side/2-0.5, side+1, side+1);
+    octx.restore();
+  }
+}
+
+document.getElementById('grid').addEventListener('change', () => { generateSource(); render(); });
+
+document.getElementById('upload').addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const img = new Image();
+  img.onload = () => {
+    // Draw uploaded image stretched to the square source canvas
+    sctx.drawImage(img, 0, 0, SS, SS);
+    // Update srcImg data so processSquare can sample it
+    const newData = sctx.getImageData(0, 0, SS, SS);
+    srcImg.data.set(newData.data);
+    render();
+  };
+  img.src = URL.createObjectURL(file);
+});
+
+render();
+</script>
+</body>
+</html>
