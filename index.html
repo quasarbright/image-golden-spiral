@@ -383,6 +383,21 @@ function render() {
       octx.strokeStyle = 'gold';
       octx.lineWidth = 1.5;
       octx.strokeRect(sx + 0.75, sy + 0.75, side - 1.5, side - 1.5);
+
+      // Quarter-circle arc for the golden spiral
+      // dir=0(left): center=bottom-right, π→-π/2
+      // dir=1(top):  center=bottom-left,  -π/2→0
+      // dir=2(right):center=top-left,     0→π/2
+      // dir=3(bottom):center=top-right,   π/2→π
+      const [cx, cy, a0, a1] = [
+        [sx+side, sy+side, Math.PI,      -Math.PI/2],
+        [sx,      sy+side, -Math.PI/2,   0          ],
+        [sx,      sy,      0,             Math.PI/2  ],
+        [sx+side, sy,      Math.PI/2,    Math.PI    ],
+      ][dir];
+      octx.beginPath();
+      octx.arc(cx, cy, side, a0, a1, false);
+      octx.stroke();
     }
   }
 }
