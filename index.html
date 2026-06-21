@@ -33,7 +33,7 @@
   </div>
 
   <div class="controls">
-    <label><input type="checkbox" id="grid" /> show gridlines</label>
+    <label><input type="checkbox" id="overlay" /> show golden squares</label>
     <label>upload image<br><input type="file" id="upload" accept="image/*" /></label>
   </div>
 
@@ -57,14 +57,10 @@ function hsv2rgb(h, s, v) {
 }
 const srcImg = sctx.createImageData(SS, SS);
 function generateSource() {
-  const showGrid = document.getElementById('grid').checked;
   for (let y=0; y<SS; y++) for (let x=0; x<SS; x++) {
     const [r,g,b] = hsv2rgb(x/SS, 1, 1-y/SS);
     const o=(y*SS+x)*4;
-    const gridW = 2;
-    const onGrid = showGrid && ((x % (SS/8)) < gridW || (y % (SS/8)) < gridW);
-    if (onGrid) { srcImg.data[o]=255; srcImg.data[o+1]=255; srcImg.data[o+2]=255; }
-    else { srcImg.data[o]=r*255; srcImg.data[o+1]=g*255; srcImg.data[o+2]=b*255; }
+    srcImg.data[o]=r*255; srcImg.data[o+1]=g*255; srcImg.data[o+2]=b*255;
     srcImg.data[o+3]=255;
   }
   sctx.putImageData(srcImg, 0, 0);
@@ -382,10 +378,16 @@ function render() {
     octx.rotate((i * Math.PI) / 2);
     octx.drawImage(squares[i], -side/2-0.5, -side/2-0.5, side+1, side+1);
     octx.restore();
+
+    if (document.getElementById('overlay').checked) {
+      octx.strokeStyle = 'gold';
+      octx.lineWidth = 1.5;
+      octx.strokeRect(sx + 0.75, sy + 0.75, side - 1.5, side - 1.5);
+    }
   }
 }
 
-document.getElementById('grid').addEventListener('change', () => { generateSource(); render(); });
+document.getElementById('overlay').addEventListener('change', () => { render(); });
 
 document.getElementById('upload').addEventListener('change', (e) => {
   const file = e.target.files[0];
