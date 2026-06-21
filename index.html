@@ -393,6 +393,7 @@ document.getElementById('upload').addEventListener('change', (e) => {
   const img = new Image();
   img.onload = () => {
     // Draw uploaded image stretched to the square source canvas
+    sctx.clearRect(0, 0, SS, SS);
     sctx.drawImage(img, 0, 0, SS, SS);
     // Update srcImg data so processSquare can sample it
     const newData = sctx.getImageData(0, 0, SS, SS);
